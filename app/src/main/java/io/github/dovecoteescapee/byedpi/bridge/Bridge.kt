@@ -70,7 +70,6 @@ class DohResolver(
         return copy
     }
 
-    @Suppress("DEPRECATION")
     private fun fetch(url: String, query: ByteArray): ByteArray? = try {
         val u = URL(url)
         val ip = BOOTSTRAP[u.host]
@@ -82,9 +81,6 @@ class DohResolver(
         c.readTimeout = 4000
         c.setRequestProperty("Content-Type", "application/dns-message")
         c.setRequestProperty("Accept", "application/dns-message")
-        if (ip != null && !u.host.isNullOrBlank()) {
-            c.setRequestProperty("Host", u.host)
-        }
         c.outputStream.use { it.write(query) }
         if (c.responseCode == 200) c.inputStream.use { it.readBytes() } else null
     } catch (e: Exception) {
@@ -165,20 +161,19 @@ class FrontProxy(
     @Volatile private var server: ServerSocket? = null
 
     fun start(port: Int) {
-        stop()
         val s = ServerSocket(port, 256, InetAddress.getByName("127.0.0.1"))
         server = s
         pool.execute {
             while (!s.isClosed) {
-                val c = try { s.accept() } catch (_: IOException) { break }
+                val c = try { s.accept() } catch (e: IOException) { break }
                 pool.execute { handle(c) }
             }
         }
     }
 
     fun stop() {
-        try { server?.close() } catch (_: IOException) {}
-        server = null
+        try { server?.close() } catch (e: IOException) {}
+        pool.shutdownNow()
     }
 
     private class Addr(val raw: ByteArray, val port: Int)
@@ -207,15 +202,13 @@ class FrontProxy(
                 val n = inp.readUnsignedByte(); inp.readFully(ByteArray(n))
                 out.write(byteArrayOf(5, 0)); out.flush()
                 val head = ByteArray(4); inp.readFully(head)
-                val cmd = head[1].toInt() and 0xff
-                val atyp = head[3].toInt() and 0xff
-                val addr = readAddr(inp, atyp)
-                when (cmd) {
+                val addr = readAddr(inp, head[3].toInt())
+                when (head[1].toInt()) {
                     1 -> connect(inp, out, head + addr.raw, addr.port)
                     3 -> udpAssociate(c, out)
                     else -> { out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush() }
                 }
-            } catch (_: IOException) {
+            } catch (e: IOException) {
             }
         }
     }
@@ -235,23 +228,21 @@ class FrontProxy(
             ui.readFully(ByteArray(2))
             uo.write(request); uo.flush()
             val rh = ByteArray(4); ui.readFully(rh)
-            val rep = rh[1].toInt() and 0xff
-            val rAtyp = rh[3].toInt() and 0xff
-            val ra = readAddr(ui, rAtyp)
+            val ra = readAddr(ui, rh[3].toInt())
             out.write(rh + ra.raw); out.flush()
-            if (rep != 0) {
+            if (rh[1].toInt() != 0) {
                 if (port == 443) monitor.onResult(false)
                 return
             }
             established = true
             relay(cin, out, up, port)
-        } catch (_: IOException) {
+        } catch (e: IOException) {
             if (!established) {
-                try { out.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush() } catch (_: IOException) {}
+                try { out.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush() } catch (e: IOException) {}
                 if (port == 443) monitor.onResult(false)
             }
         } finally {
-            try { up.close() } catch (_: IOException) {}
+            try { up.close() } catch (e: IOException) {}
         }
     }
 
@@ -271,9 +262,9 @@ class FrontProxy(
                     uo.write(buf, 0, n); uo.flush()
                     sent.addAndGet(n.toLong())
                 }
-            } catch (_: IOException) {
+            } catch (e: IOException) {
             }
-            try { up.shutdownOutput() } catch (_: IOException) {}
+            try { up.shutdownOutput() } catch (e: IOException) {}
         }
 
         var failed = false
@@ -287,9 +278,9 @@ class FrontProxy(
                 if (received.addAndGet(n.toLong()) >= HEALTHY_BYTES) up.soTimeout = 0
             }
             if (track && received.get() == 0L && sent.get() > 0) failed = true
-        } catch (_: SocketTimeoutException) {
+        } catch (e: SocketTimeoutException) {
             if (track && sent.get() > 0) failed = true
-        } catch (_: IOException) {
+        } catch (e: IOException) {
             if (track && sent.get() > 0 && received.get() < HEALTHY_BYTES) failed = true
         }
         if (track && sent.get() > 0) monitor.onResult(!failed)
@@ -316,7 +307,7 @@ class FrontProxy(
                         clientAddr.set(pkt.socketAddress)
                         handleDatagram(buf, pkt.length, local, direct, pkt.socketAddress)
                     }
-                } catch (_: IOException) {
+                } catch (e: IOException) {
                 }
             }
 
@@ -329,18 +320,18 @@ class FrontProxy(
                         direct.receive(pkt)
                         val ca = clientAddr.get() ?: continue
                         val ab = pkt.address.address
-                        val hdr = byteArrayOf(0, 0, 0, if (ab.size == 4) 1 else 4) + ab +
+                        val hdr = byteArrayOf(0, 0, 0, (if (ab.size == 4) 1 else 4).toByte()) + ab +
                             byteArrayOf((pkt.port shr 8).toByte(), pkt.port.toByte())
                         val data = hdr + buf.copyOf(pkt.length)
                         local.send(DatagramPacket(data, data.size, ca))
                     }
-                } catch (_: IOException) {
+                } catch (e: IOException) {
                 }
             }
 
             val ins = c.getInputStream()
             while (ins.read() >= 0) { /* kontrol bağlantısı kapanana kadar bekle */ }
-        } catch (_: IOException) {
+        } catch (e: IOException) {
         } finally {
             local.close()
             direct.close()
@@ -352,7 +343,7 @@ class FrontProxy(
         local: DatagramSocket, direct: DatagramSocket, from: SocketAddress,
     ) {
         if (len < 10 || buf[2].toInt() != 0) return
-        val atyp = buf[3].toInt() and 0xff
+        val atyp = buf[3].toInt()
         val addrLen = when (atyp) {
             1 -> 4
             4 -> 16
@@ -370,13 +361,13 @@ class FrontProxy(
             pool.execute {
                 val resp = doh.resolve(payload) ?: return@execute
                 val data = header + resp
-                try { local.send(DatagramPacket(data, data.size, from)) } catch (_: IOException) {}
+                try { local.send(DatagramPacket(data, data.size, from)) } catch (e: IOException) {}
             }
         } else if (atyp != 3) {
             try {
                 val dst = InetAddress.getByAddress(buf.copyOfRange(4, 4 + addrLen))
                 direct.send(DatagramPacket(payload, payload.size, dst, port))
-            } catch (_: IOException) {
+            } catch (e: IOException) {
             }
         }
     }
