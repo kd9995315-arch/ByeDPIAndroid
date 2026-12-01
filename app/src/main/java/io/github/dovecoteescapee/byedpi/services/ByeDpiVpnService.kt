@@ -3,6 +3,8 @@ package io.github.dovecoteescapee.byedpi.services
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -11,12 +13,17 @@ import androidx.lifecycle.lifecycleScope
 import io.github.dovecoteescapee.byedpi.R
 import io.github.dovecoteescapee.byedpi.activities.MainActivity
 import io.github.dovecoteescapee.byedpi.core.ByeDpiProxy
+import io.github.dovecoteescapee.byedpi.bridge.DohResolver
+import io.github.dovecoteescapee.byedpi.bridge.FrontProxy
+import io.github.dovecoteescapee.byedpi.bridge.StrategySwitcher
+import io.github.dovecoteescapee.byedpi.core.ByeDpiProxyCmdPreferences
 import io.github.dovecoteescapee.byedpi.core.ByeDpiProxyPreferences
 import io.github.dovecoteescapee.byedpi.core.TProxyService
 import io.github.dovecoteescapee.byedpi.data.*
 import io.github.dovecoteescapee.byedpi.utility.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,6 +36,10 @@ class ByeDpiVpnService : LifecycleVpnService() {
     private var tunFd: ParcelFileDescriptor? = null
     private val mutex = Mutex()
     private var stopping: Boolean = false
+    private var switching: Boolean = false
+    private var front: FrontProxy? = null
+    private var frontPort: Int = 1081
+    private var strategies: List<String> = emptyList()
 
     companion object {
         private val TAG: String = ByeDpiVpnService::class.java.simpleName
@@ -36,6 +47,16 @@ class ByeDpiVpnService : LifecycleVpnService() {
         private const val NOTIFICATION_CHANNEL_ID: String = "ByeDPIVpn"
 
         private var status: ServiceStatus = ServiceStatus.Disconnected
+
+        private const val DEFAULT_DOH = "https://1.1.1.1/dns-query"
+        private const val DEFAULT_APPS = "com.roblox.client"
+        private val DEFAULT_STRATEGIES = listOf(
+            "-s1+s -r1+s",
+            "-d1+s -r1+s",
+            "-o1 -r1+s",
+            "-f-1 -t6 -r1+s",
+            "-s1 -d3+s -s6+s -d9+s -r1+s",
+        )
     }
 
     override fun onCreate() {
@@ -82,7 +103,9 @@ class ByeDpiVpnService : LifecycleVpnService() {
 
         try {
             mutex.withLock {
+                strategies = loadStrategies(getPreferences())
                 startProxy()
+                startFront()
                 startTun2Socks()
             }
             updateStatus(ServiceStatus.Connected)
@@ -113,6 +136,8 @@ class ByeDpiVpnService : LifecycleVpnService() {
         mutex.withLock {
             stopping = true
             try {
+                try { front?.stop() } catch (e: Exception) {}
+                front = null
                 stopTun2Socks()
                 stopProxy()
             } catch (e: Exception) {
@@ -134,12 +159,17 @@ class ByeDpiVpnService : LifecycleVpnService() {
             throw IllegalStateException("Proxy fields not null")
         }
 
-        val preferences = getByeDpiPreferences()
+        launchProxy(buildPreferences(0))
 
+        Log.i(TAG, "Proxy started")
+    }
+
+    private fun launchProxy(preferences: ByeDpiProxyPreferences) {
         proxyJob = lifecycleScope.launch(Dispatchers.IO) {
             val code = byeDpiProxy.startProxy(preferences)
 
             withContext(Dispatchers.Main) {
+                if (switching) return@withContext // strateji değişirken kapanma normal
                 if (code != 0) {
                     Log.e(TAG, "Proxy stopped with code $code")
                     updateStatus(ServiceStatus.Failed)
@@ -151,8 +181,69 @@ class ByeDpiVpnService : LifecycleVpnService() {
                 }
             }
         }
+    }
 
-        Log.i(TAG, "Proxy started")
+    private fun proxyPort(): Int =
+        getPreferences().getString("byedpi_proxy_port", null)?.toIntOrNull() ?: 1080
+
+    private fun loadStrategies(sp: SharedPreferences): List<String> {
+        if (!sp.getBoolean("auto_switch", true)) return emptyList()
+        val list = sp.getStringNotNull("auto_strategies", "")
+            .split(";")
+            .map { line -> line.trim() }
+            .filter { line -> line.isNotEmpty() }
+        return if (list.isEmpty()) DEFAULT_STRATEGIES else list
+    }
+
+    private fun buildPreferences(index: Int): ByeDpiProxyPreferences {
+        if (strategies.isEmpty()) return getByeDpiPreferences()
+        val args = arrayOf("ciadpi", "-i", "127.0.0.1", "-p", proxyPort().toString()) +
+                shellSplit(strategies[index])
+        return ByeDpiProxyCmdPreferences(args)
+    }
+
+    private fun currentDohUrl(): String {
+        val sp = getPreferences()
+        val v = sp.getStringNotNull("doh_url", DEFAULT_DOH)
+        if (v != "custom") return v
+        val custom = sp.getStringNotNull("doh_custom_url", "").trim()
+        return if (custom.startsWith("https://")) custom else DEFAULT_DOH
+    }
+
+    private suspend fun startFront() {
+        val upstream = proxyPort()
+        frontPort = upstream + 1
+        val doh = DohResolver({ currentDohUrl() }) { msg -> Log.w(TAG, msg) }
+        val switcher = StrategySwitcher(
+            strategies.size,
+            strategies.size >= 2,
+            { msg -> Log.i(TAG, msg) },
+        ) { idx -> lifecycleScope.launch { switchStrategy(idx) } }
+        val proxy = FrontProxy(upstream, doh, switcher) { msg -> Log.d(TAG, msg) }
+        withContext(Dispatchers.IO) { proxy.start(frontPort) }
+        front = proxy
+        Log.i(TAG, "Front proxy on $frontPort -> $upstream, strategies: ${strategies.size}")
+    }
+
+    private suspend fun switchStrategy(index: Int) {
+        mutex.withLock {
+            if (status != ServiceStatus.Connected || stopping || strategies.isEmpty()) return
+            switching = true
+            try {
+                Log.i(TAG, "Switching strategy -> ${strategies[index]}")
+                try {
+                    byeDpiProxy.stopProxy()
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopProxy while switching failed", e)
+                }
+                proxyJob?.join()
+                proxyJob = null
+                launchProxy(buildPreferences(index))
+                delay(300)
+            } finally {
+                switching = false
+            }
+        }
     }
 
     private suspend fun stopProxy() {
@@ -178,8 +269,7 @@ class ByeDpiVpnService : LifecycleVpnService() {
         }
 
         val sharedPreferences = getPreferences()
-        val port = sharedPreferences.getString("byedpi_proxy_port", null)?.toInt() ?: 1080
-        val dns = sharedPreferences.getStringNotNull("dns_ip", "1.1.1.1")
+        val dns = sharedPreferences.getStringNotNull("dns_ip", "1.1.1.1").ifBlank { "1.1.1.1" }
         val ipv6 = sharedPreferences.getBoolean("ipv6_enable", false)
 
         val tun2socksConfig = """
@@ -188,7 +278,7 @@ class ByeDpiVpnService : LifecycleVpnService() {
         | socks5:
         |   mtu: 8500
         |   address: 127.0.0.1
-        |   port: $port
+        |   port: $frontPort
         |   udp: udp
         """.trimMargin("| ")
 
@@ -297,7 +387,24 @@ class ByeDpiVpnService : LifecycleVpnService() {
             builder.setMetered(false)
         }
 
-        builder.addDisallowedApplication(applicationContext.packageName)
+        val apps = getPreferences().getStringNotNull("tunnel_apps", DEFAULT_APPS)
+            .split(",", ";", " ", "\n")
+            .map { p -> p.trim() }
+            .filter { p -> p.isNotEmpty() }
+        if (apps.isEmpty()) {
+            builder.addDisallowedApplication(applicationContext.packageName)
+        } else {
+            var added = 0
+            for (pkg in apps) {
+                try {
+                    builder.addAllowedApplication(pkg)
+                    added++
+                } catch (e: PackageManager.NameNotFoundException) {
+                    Log.w(TAG, "App not installed: $pkg")
+                }
+            }
+            if (added == 0) throw IllegalStateException("Selected apps are not installed")
+        }
 
         return builder
     }
