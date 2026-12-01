@@ -37,6 +37,43 @@
     </androidx.preference.PreferenceCategory>
 
     <androidx.preference.PreferenceCategory
+        android:title="@string/roblox_category">
+
+        <DropDownPreference
+            android:key="doh_url"
+            android:title="@string/doh_provider"
+            android:entries="@array/doh_names"
+            android:entryValues="@array/doh_urls"
+            android:defaultValue="https://1.1.1.1/dns-query"
+            app:useSimpleSummaryProvider="true" />
+
+        <com.takisoft.preferencex.EditTextPreference
+            android:key="doh_custom_url"
+            android:title="@string/doh_custom"
+            android:defaultValue=""
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreference
+            android:key="auto_switch"
+            android:title="@string/auto_switch"
+            android:summary="@string/auto_switch_summary"
+            android:defaultValue="true" />
+
+        <com.takisoft.preferencex.EditTextPreference
+            android:key="auto_strategies"
+            android:title="@string/auto_strategies"
+            android:summary="@string/auto_strategies_summary"
+            android:defaultValue="" />
+
+        <com.takisoft.preferencex.EditTextPreference
+            android:key="tunnel_apps"
+            android:title="@string/tunnel_apps"
+            android:defaultValue="com.roblox.client"
+            app:useSimpleSummaryProvider="true" />
+
+    </androidx.preference.PreferenceCategory>
+
+    <androidx.preference.PreferenceCategory
         android:title="@string/byedpi_category">
 
         <SwitchPreference
